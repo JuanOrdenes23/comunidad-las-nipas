@@ -9,20 +9,45 @@ const SHEET_URLS = [
   `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:csv&sheet=Hoja1`,
 ];
 
-const MESES = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic","Ene'27"];
+/* ════════════════ Calendario ════════════════
+   Índice de mes 0..23 = Ene 2026 .. Dic 2027.
+   - Ene–Feb 2026: aporte voluntario.
+   - Desde Mar 2026 (incluido todo 2027): cuota obligatoria.
+   - Un mes está "vencido" cuando ya comenzó el mes siguiente. */
+const ANIO_INI = 2026;
+const ANIOS = [2026, 2027];
+const N_MESES = ANIOS.length * 12;
+const MES_CORTO = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
+const MES_LARGO = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+const etiquetaMes = i => MES_CORTO[i % 12] + " " + (ANIO_INI + Math.floor(i / 12));
 const MES_VOL_HASTA = 1;
 const MES_OBL_DESDE = 2;
+const CUOTA_MENSUAL = 3000;   // cuota obligatoria por parcela, en pesos
 
 function calcMesActivo(){
+  // Índice del mes en curso (no vencido). Todo mes con índice menor ya venció.
   const hoy = new Date();
-  const anio = hoy.getFullYear();
-  const mes = hoy.getMonth();
-  if(anio === 2026) return Math.min(mes, 12);
-  if(anio === 2027 && mes === 0) return 12;
-  if(anio > 2027) return 12;
-  return 2;
+  const i = (hoy.getFullYear() - ANIO_INI) * 12 + hoy.getMonth();
+  return Math.max(0, Math.min(i, N_MESES));
 }
 const MES_ACTIVO = calcMesActivo();
+
+// Saldo pendiente 2026: cuotas obligatorias Mar–Dic 2026 sin pago registrado.
+// Se cuenta por mes (pago > 0 = mes cubierto), igual que el estado Al Día/Pendiente,
+// porque los montos mensuales de la planilla incluyen cuotas de mantención y rifa.
+function saldoAnio(pagos, anio){
+  const desde = Math.max((anio - ANIO_INI) * 12, MES_OBL_DESDE);
+  const hasta = (anio - ANIO_INI) * 12 + 12;
+  const impagos = [];
+  for(let i = desde; i < hasta; i++) if(!(pagos[i] > 0)) impagos.push(i);
+  const vencidos  = impagos.filter(i => i <  MES_ACTIVO);
+  const porVencer = impagos.filter(i => i >= MES_ACTIVO);
+  return {
+    vencidos, porVencer,
+    montoVencido: vencidos.length * CUOTA_MENSUAL,
+    montoTotal:   impagos.length * CUOTA_MENSUAL,
+  };
+}
 
 /* ════════════════ Lectura y validación de la planilla ════════════════
    Reglas para que un cambio en la planilla no rompa la app:
@@ -75,7 +100,7 @@ function splitCsv(text){
 
 const MES_TXT = {ene:1,jan:1,feb:2,mar:3,abr:4,apr:4,may:5,jun:6,jul:7,ago:8,aug:8,sep:9,set:9,oct:10,nov:11,dic:12,dec:12};
 
-// Convierte un encabezado de mes al índice 0..12 (Ene 2026 .. Ene 2027), o -1
+// Convierte un encabezado de mes al índice 0..23 (Ene 2026 .. Dic 2027), o -1
 function idxMes(h){
   const s = normTexto(h);
   let y, m;
@@ -92,7 +117,7 @@ function idxMes(h){
   else return -1;
   if(y < 100) y += 2000;
   const i = (y-2026)*12 + (m-1);
-  return i >= 0 && i < 13 ? i : -1;
+  return i >= 0 && i < N_MESES ? i : -1;
 }
 
 function parseCsv(text){
@@ -111,11 +136,15 @@ function parseCsv(text){
   const cN = col(c=>c.startsWith("nombre"), 1);
   const cR = col(c=>c.startsWith("rifa"), 2);
   const cM = col(c=>c.startsWith("mantenc"), 3);
-  let cMes = Array(13).fill(-1);
+  let cMes = Array(N_MESES).fill(-1);
   filas[hIdx].forEach((c,i)=>{ const k = idxMes(c); if(k >= 0 && cMes[k] < 0) cMes[k] = i; });
   if(cMes.filter(i=>i>=0).length < 12){
-    avisos.push("Encabezados de meses no reconocidos: se usan columnas E a Q.");
-    cMes = Array.from({length:13},(_,i)=>4+i);
+    avisos.push("Encabezados de meses no reconocidos: se usan columnas desde la E (Ene 2026) en orden.");
+    cMes = Array.from({length:N_MESES},(_,i)=>4+i);
+  } else {
+    // Meses sin columna en la planilla (p. ej. 2027 aún no agregado) se leen como sin pago
+    const faltan = cMes.map((c,i)=>c<0 ? etiquetaMes(i) : null).filter(Boolean);
+    if(faltan.length) avisos.push("Meses sin columna en la planilla: " + faltan.join(", ") + ".");
   }
 
   const vistos = new Set();
@@ -133,16 +162,21 @@ function parseCsv(text){
       n: (c[cN]||"").trim(),
       rifa: parseNum(c[cR]),
       mant: parseNum(c[cM]),
-      pagos: cMes.map(i=>parseNum(c[i])),
+      pagos: cMes.map(i=> i >= 0 ? parseNum(c[i]) : 0),
     });
   });
   if(!rows.length) throw new Error("La planilla no trae parcelas");
   return { rows, avisos };
 }
 
-const CACHE_KEY = "nipas_datos_v1";
+const CACHE_KEY = "nipas_datos_v2";   // v2: 24 meses (2026–2027)
 function leerCache(){
-  try { const c = JSON.parse(localStorage.getItem(CACHE_KEY)); return c && Array.isArray(c.rows) ? c : null; }
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY));
+    if(!c || !Array.isArray(c.rows)) return null;
+    c.rows.forEach(r=>{ while(r.pagos.length < N_MESES) r.pagos.push(0); });
+    return c;
+  }
   catch { return null; }
 }
 function guardarCache(rows){
@@ -199,6 +233,7 @@ export default function App(){
   const [cargando, setCargando]   = useState(true);
   const [errorCarga, setErrorCarga] = useState("");
   const [actualizado, setActualizado] = useState(null);
+  const [anioGrid, setAnioGrid] = useState(MES_ACTIVO >= 12 ? 2027 : 2026);
 
   function cargarDatos(){
     setCargando(true);
@@ -218,11 +253,17 @@ export default function App(){
 
   useEffect(()=>{ cargarDatos(); },[]);
 
-  const stats = useMemo(()=>({
-    total:   raw.length,
-    alDia:   raw.filter(r=>getEstado(r.pagos)==="Al Día").length,
-    pendiente: raw.filter(r=>getEstado(r.pagos)==="Pendiente").length,
-  }),[raw]);
+  const stats = useMemo(()=>{
+    const saldos = raw.map(r=>saldoAnio(r.pagos, 2026));
+    return {
+      total:   raw.length,
+      alDia:   raw.filter(r=>getEstado(r.pagos)==="Al Día").length,
+      pendiente: raw.filter(r=>getEstado(r.pagos)==="Pendiente").length,
+      saldoVencido2026: saldos.reduce((s,x)=>s+x.montoVencido,0),
+      saldoTotal2026:   saldos.reduce((s,x)=>s+x.montoTotal,0),
+      conSaldo2026:     saldos.filter(x=>x.montoVencido>0).length,
+    };
+  },[raw]);
 
   function buscar(){
     setError(""); setResultado(null);
@@ -287,7 +328,8 @@ export default function App(){
         <div style={{display:"flex",gap:8}}>
           {[["dashboard","📊","Dashboard"],["residente","🏠","Mi Parcela"]].map(([v,ico,lbl])=>(
             <button key={v}
-              onClick={()=>{ setVista(v); setError(""); setResultado(null); setParcela(""); }}
+              onClick={()=>{ setVista(v); setError(""); setResultado(null); setParcela("");
+                setAnioGrid(MES_ACTIVO >= 12 ? 2027 : 2026); }}
               style={{
                 flex:1,padding:"12px 8px",borderRadius:12,border:"none",cursor:"pointer",
                 fontWeight:700,fontSize:15,display:"flex",alignItems:"center",
@@ -351,6 +393,24 @@ export default function App(){
               </div>
             </div>
 
+            {/* Saldo pendiente 2026 (comunidad) */}
+            <div style={{...cardBase,borderColor:N.rojoBorde,background:N.rojoBg}}>
+              <div style={{fontSize:13,color:N.textoMuted,fontWeight:700,letterSpacing:.5,marginBottom:8}}>
+                💰 SALDO PENDIENTE 2026
+              </div>
+              <div style={{fontSize:40,fontWeight:900,color:"#ef9a9a",lineHeight:1}}>
+                ${stats.saldoVencido2026.toLocaleString("es-CL")}
+              </div>
+              <ul style={{margin:"12px 0 0",paddingLeft:20,fontSize:14,color:N.texto,lineHeight:1.7}}>
+                <li>Cuotas vencidas sin pago (cuota ${CUOTA_MENSUAL.toLocaleString("es-CL")} / mes)</li>
+                <li><strong>{stats.conSaldo2026}</strong> parcelas con saldo vencido</li>
+                {stats.saldoTotal2026 > stats.saldoVencido2026 && (
+                  <li>Si se suma lo que aún no vence de 2026:{" "}
+                    <strong>${stats.saldoTotal2026.toLocaleString("es-CL")}</strong></li>
+                )}
+              </ul>
+            </div>
+
             {/* Período */}
             <div style={{textAlign:"center",fontSize:13,color:N.textoMuted,
               background:N.bgCard2,borderRadius:10,padding:"10px 14px",
@@ -359,7 +419,7 @@ export default function App(){
               <strong style={{color:N.verde}}>
                 {MES_ACTIVO <= MES_OBL_DESDE
                   ? "Aún no vence ningún mes obligatorio"
-                  : "Marzo — " + (MES_ACTIVO <= 12 ? MESES[MES_ACTIVO-1]+" 2026" : "Ene 2027")}
+                  : "Marzo 2026 — " + MES_LARGO[(MES_ACTIVO-1)%12] + " " + (ANIO_INI + Math.floor((MES_ACTIVO-1)/12))}
               </strong>
             </div>
 
@@ -500,13 +560,66 @@ export default function App(){
                     </div>
                   </div>
 
+                  {/* Saldo pendiente 2026 */}
+                  {(()=>{
+                    const s = saldoAnio(r.pagos, 2026);
+                    const lista = idx => idx.map(i=>MES_CORTO[i%12]).join(", ");
+                    if(!s.vencidos.length && !s.porVencer.length) return(
+                      <div style={{...cardBase,borderColor:N.verdeBorde,background:N.verdeBg}}>
+                        <div style={{fontSize:16,fontWeight:800,color:N.verdeClaro}}>
+                          ✅ Sin saldo pendiente en 2026
+                        </div>
+                      </div>
+                    );
+                    return(
+                      <div style={{...cardBase,
+                        borderColor: s.vencidos.length ? N.rojoBorde : N.borde,
+                        background:  s.vencidos.length ? N.rojoBg    : N.bgCard}}>
+                        <div style={{fontSize:13,color:N.textoMuted,fontWeight:700,letterSpacing:.5,marginBottom:6}}>
+                          💰 SALDO PENDIENTE 2026
+                        </div>
+                        <div style={{fontSize:36,fontWeight:900,lineHeight:1,
+                          color: s.vencidos.length ? "#ef9a9a" : N.verdeClaro}}>
+                          ${s.montoVencido.toLocaleString("es-CL")}
+                        </div>
+                        <ul style={{margin:"12px 0 0",paddingLeft:20,fontSize:15,color:N.texto,lineHeight:1.7}}>
+                          {s.vencidos.length > 0 && (
+                            <li><strong>{s.vencidos.length}</strong> {s.vencidos.length===1?"cuota vencida":"cuotas vencidas"} sin pago:{" "}
+                              {lista(s.vencidos)}</li>
+                          )}
+                          {s.porVencer.length > 0 && (
+                            <li>Por vencer: {lista(s.porVencer)} (${(s.porVencer.length*CUOTA_MENSUAL).toLocaleString("es-CL")})</li>
+                          )}
+                          <li>Para cerrar 2026 al día:{" "}
+                            <strong style={{color:N.amarillo}}>${s.montoTotal.toLocaleString("es-CL")}</strong></li>
+                        </ul>
+                        <div style={{fontSize:12,color:N.textoMuted,marginTop:8}}>
+                          Cuota mensual ${CUOTA_MENSUAL.toLocaleString("es-CL")} · Ene y Feb son voluntarios
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Grid meses */}
                   <div style={cardBase}>
-                    <div style={{fontSize:16,fontWeight:800,marginBottom:16,color:N.texto}}>
-                      Estado de Pagos
+                    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",
+                      marginBottom:16,gap:8}}>
+                      <div style={{fontSize:16,fontWeight:800,color:N.texto}}>Estado de Pagos</div>
+                      <div style={{display:"flex",gap:6}}>
+                        {ANIOS.map(a=>(
+                          <button key={a} onClick={()=>setAnioGrid(a)}
+                            style={{padding:"8px 14px",borderRadius:10,border:"none",cursor:"pointer",
+                              fontWeight:800,fontSize:15,
+                              background: anioGrid===a ? N.verde : N.bgCard2,
+                              color:      anioGrid===a ? "#fff"  : N.textoMuted}}>
+                            {a}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                     <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10}}>
-                      {MESES.map((mes,i)=>{
+                      {MES_CORTO.map((mes,k)=>{
+                        const i         = (anioGrid - ANIO_INI) * 12 + k;
                         const pago      = r.pagos[i];
                         const esVol     = i <= MES_VOL_HASTA;
                         const esOblVenc = i >= MES_OBL_DESDE && i < MES_ACTIVO;
